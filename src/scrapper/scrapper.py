@@ -44,8 +44,39 @@ def clean_pokemon_name(card_name: str) -> str:
 
     debug("Cleaned pokemon name: '%s' -> '%s'", card_name, cleaned_name)
     return cleaned_name
-    
-    
+
+
+def prompt_pokemon_identification(card_name: str, cleaned_name: str, connection, lang_id: int):
+    """Prompt user to identify a Pokemon when auto-detection fails"""
+    print(f"\n⚠ Cannot identify Pokemon for card: '{card_name}'")
+    print(f"  Cleaned name: '{cleaned_name}'")
+    print("  Enter Pokemon name, dex ID (number), or press Enter to skip:")
+
+    user_input = input("  > ").strip()
+
+    if not user_input:
+        return None  # Skip this card
+
+    # Check if input is a number (dex ID)
+    if user_input.isdigit():
+        return int(user_input)
+
+    # Try to find Pokemon by the entered name
+    dex_id = get_pokemon_id_by_name(connection, user_input, lang_id)
+    if dex_id and dex_id != 0:
+        return dex_id
+
+    # Name not found, ask if they want to enter dex ID directly
+    print(f"  Pokemon '{user_input}' not found in database.")
+    print("  Enter dex ID (number) or press Enter to skip:")
+    dex_input = input("  > ").strip()
+
+    if dex_input.isdigit():
+        return int(dex_input)
+
+    return None  # Skip
+
+
 language_ids = {
     "fr": 1,
     "en": 2,
@@ -118,15 +149,21 @@ category_id_table_name= {
 }
 
 
-def scrap_poke_data(connection, lang: str):
+def scrap_poke_data(connection, lang: str, target_series: str = None, dry_run: bool = False, interactive: bool = False):
     # Load category IDs from database
     category_ids = get_category_ids_mapping(connection)
-    
+
+    # Dry run tracking
+    if dry_run:
+        print("\n=== DRY RUN MODE ===")
+        print("No changes will be made to the database.\n")
+    total_new_cards = 0
+
     base_url = f"https://api.tcgdex.net/v2/{api_langs[lang]}"
     blocs_url = f"{base_url}/series"
     sets_url = f"{base_url}/sets"
     cards_url = f"{base_url}/cards"
-    
+
     # Get bloc list
     blocs_data = fetch_data(blocs_url)
     debug("Blocs data: %s", blocs_data)
@@ -135,59 +172,99 @@ def scrap_poke_data(connection, lang: str):
             if bloc_data["id"] == "tcgp":
                 debug("Skipping bloc: %s", bloc_data["id"])
                 continue
+
+            # Fetch sets data (reused for target_series check and processing)
+            sets_data = fetch_data(f"{blocs_url}/{bloc_data['id']}")
+
+            # If targeting a specific series, check if this bloc contains it
+            if target_series:
+                if sets_data:
+                    set_ids = [s['id'] for s in sets_data.get('sets', [])]
+                    if target_series not in set_ids:
+                        debug("Skipping bloc %s - target series %s not found", bloc_data["id"], target_series)
+                        continue
+                else:
+                    debug("Skipping bloc %s - could not fetch sets", bloc_data["id"])
+                    continue
+
             info("Scrapping bloc: %s", bloc_data["id"])
-            
-            # Get the actual tcg_language_id (integer) from database
-            tcg_lang_id = get_tcg_language_id_by_slug(connection, tcg_language_ids[lang])
-            if tcg_lang_id is None:
-                error("TCG Language ID not found for slug: %s", tcg_language_ids[lang])
-                continue
-                
+
             # Create bloc slug in the format: poke-fr/sv
             bloc_slug = f"{tcg_language_ids[lang]}/{bloc_data['id']}"
-            
-            debug("Creating bloc with slug: '%s' and tcg_language_id: %s", bloc_slug, tcg_lang_id)
-            # Create the bloc (id, set_number, position, tcg_id)
-            bloc_id = insert_bloc(connection, Bloc(bloc_slug, 1, bloc_position, tcg_lang_id))
-            
-            if bloc_id is None:
-                error("Failed to create bloc '%s'. Skipping...", bloc_slug)
-                continue
-                
-            # Add the translation bloc
-            translation_slug = f"{bloc_slug}/translation/{api_langs[lang]}"
-            insert_bloc_translation(connection, BlocTranslation(translation_slug, bloc_id, bloc_data["name"], "", language_ids[lang]))
-            # Fetch the sets
-            sets_data = fetch_data(f"{blocs_url}/{bloc_data["id"]}")
+            bloc_id = None
+
+            if not dry_run:
+                # Get the actual tcg_language_id (integer) from database
+                tcg_lang_id = get_tcg_language_id_by_slug(connection, tcg_language_ids[lang])
+                if tcg_lang_id is None:
+                    error("TCG Language ID not found for slug: %s", tcg_language_ids[lang])
+                    continue
+
+                debug("Creating bloc with slug: '%s' and tcg_language_id: %s", bloc_slug, tcg_lang_id)
+                # Create the bloc (id, set_number, position, tcg_id)
+                bloc_id = insert_bloc(connection, Bloc(bloc_slug, 1, bloc_position, tcg_lang_id))
+
+                if bloc_id is None:
+                    error("Failed to create bloc '%s'. Skipping...", bloc_slug)
+                    continue
+
+                # Add the translation bloc
+                translation_slug = f"{bloc_slug}/translation/{api_langs[lang]}"
+                insert_bloc_translation(connection, BlocTranslation(translation_slug, bloc_id, bloc_data["name"], "", language_ids[lang]))
+
+            # Process the sets
             if sets_data:
                 for set_position, set_data in enumerate(sets_data["sets"], 1):
-                    # Insert the sets
+                    # Skip if not the target series
+                    if target_series and set_data['id'] != target_series:
+                        debug("Skipping set %s - not target series %s", set_data['id'], target_series)
+                        continue
+
                     # Create set slug in the format: poke-fr/sv/sv1 (using bloc slug + clean set id)
                     set_slug = f"{bloc_slug}/{set_data['id']}"
-                    
-                    debug("Creating set with slug: '%s' and bloc_id: %s", set_slug, bloc_id)
-                    set_id = insert_set(connection, Set(set_slug, set_data["cardCount"]["total"], set_position, bloc_id))
-                    
-                    if set_id is None:
-                        error("Failed to create set '%s'. Skipping...", set_slug)
-                        continue
-                        
-                    # Add translation set
-                    set_translation_slug = f"{set_slug}/translation/{api_langs[lang]}"
-                    insert_set_translation(connection, SetTranslation(set_translation_slug, set_id, set_data["name"], "", language_ids[lang]))
-            
+                    set_id = None
+
+                    # Track cards for dry run
+                    cards_to_add = []
+
+                    if not dry_run:
+                        # Insert the sets
+                        debug("Creating set with slug: '%s' and bloc_id: %s", set_slug, bloc_id)
+                        set_id = insert_set(connection, Set(set_slug, set_data["cardCount"]["total"], set_position, bloc_id))
+
+                        if set_id is None:
+                            error("Failed to create set '%s'. Skipping...", set_slug)
+                            continue
+
+                        # Add translation set
+                        set_translation_slug = f"{set_slug}/translation/{api_langs[lang]}"
+                        insert_set_translation(connection, SetTranslation(set_translation_slug, set_id, set_data["name"], "", language_ids[lang]))
+
                     # Fetch the set cards
-                    sets_data = fetch_data(f"{sets_url}/{set_data["id"]}")
-                    for card_position, card_global_data in enumerate(sets_data["cards"]): 
+                    set_cards_data = fetch_data(f"{sets_url}/{set_data['id']}")
+                    if not set_cards_data or "cards" not in set_cards_data:
+                        error("Failed to fetch cards for set '%s'", set_data['id'])
+                        continue
+
+                    for card_position, card_global_data in enumerate(set_cards_data["cards"]):
                         # Create card slug in the format: set_slug/card_localId (with cleaned format)
                         card_slug = f"{set_slug}/{card_global_data['localId']}"
-                        
+
                         debug("Processing card with slug: '%s' (position: %s)", card_slug, card_global_data['localId'])
                         exist = get_card_id(connection, card_slug)
                         if exist != 0:
                             if check_pokemon_card(connection, exist) != 0 or check_energy_card(connection, exist) != 0 or check_trainer_card(connection, exist) != 0:
                                 debug("Already scrapped Card: %s - %s", card_global_data["id"], card_global_data["name"])
                                 continue
+
+                        # In dry run mode, collect card info and skip database operations
+                        if dry_run:
+                            cards_to_add.append({
+                                'id': card_global_data['id'],
+                                'name': card_global_data['name'],
+                                'localId': card_global_data['localId']
+                            })
+                            continue
                         # Fetch the card data
                         card_data = fetch_data(f"{cards_url}/{card_global_data["id"]}")
                         if card_data == None:
@@ -286,12 +363,20 @@ def scrap_poke_data(connection, lang: str):
                                 if dexId == 0:
                                     dexId = get_pokemon_id_by_name(connection, real_pokemon_name, language_ids[lang])
 
-                                # If still not found, log error and skip this card
+                                # If still not found, try interactive mode or skip
                                 if dexId == 0:
-                                    error("Could not determine dexId for pokemon card: '%s' (id: %s)", card_data["name"], card_data["id"])
-                                    error("Cleaned name: '%s'. Skipping this card.", real_pokemon_name)
-                                    error("Original card data: %s", card_data)
-                                    continue
+                                    if interactive:
+                                        dexId = prompt_pokemon_identification(
+                                            card_data["name"], real_pokemon_name, connection, language_ids[lang]
+                                        )
+                                        if dexId is None:
+                                            info("Skipped card: %s", card_data["name"])
+                                            continue
+                                    else:
+                                        error("Could not determine dexId for pokemon card: '%s' (id: %s)", card_data["name"], card_data["id"])
+                                        error("Cleaned name: '%s'. Skipping this card.", real_pokemon_name)
+                                        error("Original card data: %s", card_data)
+                                        continue
 
                                 # Clean the slug format for pokemon translation
                                 pokemon_slug = f"pokemon/{dexId}/{lang}"
@@ -343,4 +428,18 @@ def scrap_poke_data(connection, lang: str):
                         # Sleep to avoid overwhelming the API
                         time.sleep(0.5)
 
+                    # Dry run summary for this set
+                    if dry_run and cards_to_add:
+                        print(f"\n--- Set: {set_data['name']} ({set_data['id']}) ---")
+                        print(f"New cards to add: {len(cards_to_add)}")
+                        for card in cards_to_add:
+                            print(f"  - [{card['localId']}] {card['name']}")
+                        total_new_cards += len(cards_to_add)
+
             info("Scrapped Bloc: %s", bloc_data["name"])
+
+    # Final dry run summary
+    if dry_run:
+        print(f"\n=== DRY RUN SUMMARY ===")
+        print(f"Total new cards: {total_new_cards}")
+        print("No changes were made to the database.")

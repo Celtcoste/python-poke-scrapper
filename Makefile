@@ -9,3 +9,9 @@ database:		##Use database
 
 run:
 	@python3 -m main
+
+dry-run:
+	@python3 -m main --dry-run 
+
+interactive-run:
+	@python3 -m main --interactive
