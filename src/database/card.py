@@ -59,7 +59,7 @@ def get_card_seo_data(conn, card_id: str, language_id: str):
         cursor.execute("""
             SELECT 
                 c.position as card_position,
-                s.card_number as serie_card_count,
+                COALESCE(s.official_card_number, s.card_number) as serie_card_count,
                 st.name as serie_name,
                 bt.name as bloc_name,
                 tl.slug as tcg_language_slug
@@ -177,7 +177,7 @@ def check_energy_card(conn, id: str):
             (id,)
         )   
         res = cursor.fetchone()
-        if cursor.rowcount == -1:
+        if res is None:
             return 0
         id = res[0]
         return id
@@ -196,7 +196,7 @@ def check_trainer_card(conn, id: str):
             (id,)
         )
         res = cursor.fetchone()
-        if cursor.rowcount == -1:
+        if res is None:
             return 0
         id = res[0]
         return id
@@ -215,7 +215,7 @@ def check_pokemon_card(conn, id: str):
             (id,)
         )
         res = cursor.fetchone()
-        if cursor.rowcount == -1:
+        if res is None:
             return 0
         id = res[0]
         return id

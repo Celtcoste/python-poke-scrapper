@@ -5,7 +5,7 @@ from enum import Enum
 from ..utils.logger import debug, info, error
 
 from ..database.bloc import Bloc, BlocTranslation, insert_bloc_translation, insert_bloc, get_tcg_language_id_by_slug
-from ..database.set import Set, SetTranslation, insert_set_translation, insert_set, get_set_id_by_slug
+from ..database.set import Set, SetTranslation, insert_set_translation, insert_set, get_set_id_by_slug, get_set_counts
 from ..database.illustrator import Illustrator, insert_illustrator
 from ..database.card import Card, PokemonCard, insert_card, insert_card_translation, insert_energy_card, insert_trainer_card, insert_pokemon_card, insert_pokemon_card_element, insert_card_variant, get_card_id, check_energy_card, check_trainer_card, check_pokemon_card
 from ..database.category import get_category_id_by_name
@@ -227,10 +227,29 @@ def scrap_poke_data(connection, lang: str, target_series: str = None, dry_run: b
                     # Track cards for dry run
                     cards_to_add = []
 
+                    # Check if set exists and would be updated (works in both dry-run and normal mode)
+                    existing_set_id = get_set_id_by_slug(connection, set_slug)
+                    if existing_set_id is not None and dry_run:
+                        scraped_total = set_data["cardCount"]["total"]
+                        scraped_official = set_data["cardCount"].get("official")
+                        db_card_number, db_official_card_number = get_set_counts(connection, existing_set_id)
+
+                        # Report card_number
+                        if db_card_number is None and scraped_total is not None:
+                            print(f"  [update] Set '{set_data['id']}' (id={existing_set_id}): card_number NULL → {scraped_total}")
+                        elif db_card_number != scraped_total:
+                            print(f"  [skip] Set '{set_data['id']}' (id={existing_set_id}): card_number {db_card_number} ≠ scraped {scraped_total} (kept, already set)")
+
+                        # Report official_card_number
+                        if db_official_card_number is None and scraped_official is not None:
+                            print(f"  [update] Set '{set_data['id']}' (id={existing_set_id}): official_card_number NULL → {scraped_official}")
+                        elif db_official_card_number != scraped_official:
+                            print(f"  [skip] Set '{set_data['id']}' (id={existing_set_id}): official_card_number {db_official_card_number} ≠ scraped {scraped_official} (kept, already set)")
+
                     if not dry_run:
                         # Insert the sets
                         debug("Creating set with slug: '%s' and bloc_id: %s", set_slug, bloc_id)
-                        set_id = insert_set(connection, Set(set_slug, set_data["cardCount"]["total"], set_position, bloc_id))
+                        set_id = insert_set(connection, Set(set_slug, set_data["cardCount"]["total"], set_position, bloc_id, set_data["cardCount"].get("official")))
 
                         if set_id is None:
                             error("Failed to create set '%s'. Skipping...", set_slug)
