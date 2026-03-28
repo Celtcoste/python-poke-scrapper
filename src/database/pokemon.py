@@ -50,11 +50,9 @@ def get_pokemon_id_by_name(conn, pokemon_name: str, langId: str):
             (pokemon_name, langId)
         )   
         res = cursor.fetchone()
-        if cursor.rowcount == -1:
+        if res is None:
             return 0
-        id = res[0]
-        
-        return id
+        return res[0]
 
 
     except mysql.connector.Error as err:
