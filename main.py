@@ -39,7 +39,7 @@ def main():
         print(f"Targeting series: {target_series}")
 
     connection = create_connection()
-    scrap_poke_data(connection, Langs.FR, target_series=target_series, dry_run=dry_run, interactive=interactive)
+    scrap_poke_data(connection, Langs.EN, target_series=target_series, dry_run=dry_run, interactive=interactive)
     
     
 if __name__ == "__main__":

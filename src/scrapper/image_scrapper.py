@@ -5,7 +5,7 @@ from ..database.image import (
     Image, insert_image,
     get_series_needing_images, get_all_series_with_images,
     get_cards_needing_images, get_all_cards_with_images,
-    update_serie_translation_image,
+    update_serie_image,
     update_card_translation_image_low, update_card_translation_image_high,
 )
 
@@ -104,7 +104,7 @@ def scrape_serie_icons(conn, lang, uploader, dry_run=False, force=False):
         uploader.upload_from_bytes(data, gcs_path, content_type=mime)
         image_uuid = insert_image(conn, Image(gcs_path, mime))
         if image_uuid:
-            update_serie_translation_image(conn, serie["id"], image_uuid)
+            update_serie_image(conn, serie["id"], image_uuid)
             print(f"OK ({len(data)} bytes)")
             success += 1
         else:

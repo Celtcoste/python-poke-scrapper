@@ -445,7 +445,7 @@ def scrap_poke_data(connection, lang: str, target_series: str = None, dry_run: b
 
                         info("Scrapped card: %s - %s", card_data["id"], card_data["name"])
                         # Sleep to avoid overwhelming the API
-                        time.sleep(0.5)
+                        time.sleep(0.05)
 
                     # Dry run summary for this set
                     if dry_run and cards_to_add:

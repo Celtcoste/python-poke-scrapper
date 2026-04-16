@@ -9,6 +9,7 @@ We based our scrapping on the API https://tcgdex.dev/
 - mysql-connector (`python3 -m pip install mysql-connector-python`)
 - requests (`python3 -m pip install requests`)
 - bs4 (`python3 -m pip install bs4`)
+- google-cloud-storage (`python3 -m pip install google-cloud-storage`)
 
 ## Resources:
 

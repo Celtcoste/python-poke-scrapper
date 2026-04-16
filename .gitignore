@@ -1,2 +1,7 @@
 .env
 *.pyc
+venv
+
+gcloud.json
+gcloud.prod.json
+gcloud.dev.json
