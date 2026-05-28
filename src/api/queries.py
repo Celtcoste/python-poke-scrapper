@@ -1,6 +1,6 @@
 ALL_SERIES_QUERY = """
-query AllSeries($tcgLanguageID: ID!) {
-  blocs(tcgLanguageID: $tcgLanguageID) {
+query AllSeries {
+  blocsAdmin {
     series {
       id
       slug

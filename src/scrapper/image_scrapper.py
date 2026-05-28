@@ -138,13 +138,17 @@ def _is_valid_image_url(url):
 
 
 def resolve_serie_slugs(client, slugs, lang):
-    """Resolve serie slugs to numeric IDs via the blocs GraphQL query."""
-    from ..scrapper.scrapper import language_ids
-    lang_id = str(language_ids[lang])
+    """Resolve serie slugs to numeric IDs via the admin blocs GraphQL query.
 
-    data = client.execute(ALL_SERIES_QUERY, {"tcgLanguageID": lang_id})
+    Uses `blocsAdmin` (no language filter) and matches purely on slug — the slug
+    already encodes the language (`poke-fr/...`), and the integer `tcg_language`
+    IDs are not stable across environments.
+    """
+    del lang  # kept for caller compatibility; slug carries the language
+
+    data = client.execute(ALL_SERIES_QUERY)
     slug_to_id = {}
-    for bloc in data.get("blocs") or []:
+    for bloc in data.get("blocsAdmin") or []:
         for serie in bloc.get("series") or []:
             slug_to_id[serie["slug"]] = serie["id"]
 
@@ -169,10 +173,18 @@ def scrape_card_images(client=None, lang="fr", serie_slugs=None, serie_ids=None,
     if client is None:
         client = GraphQLClient()
 
+    requested_filter = bool(serie_slugs) or bool(serie_ids)
     resolved_ids = list(serie_ids or [])
     if serie_slugs:
         slug_ids = resolve_serie_slugs(client, serie_slugs, lang)
         resolved_ids.extend(slug_ids)
+    if requested_filter and not resolved_ids:
+        raise SystemExit(
+            "ERROR: --serie/--serie-id was specified but none of the requested series "
+            "resolved against the backend. Refusing to scan the entire catalog. "
+            "Check the slug exists in the target DB (it must match a row in `set`/`bloc` "
+            "for the env your backend points at)."
+        )
     serie_ids = resolved_ids or None
 
     lang_prefix = f"poke-{lang}"
