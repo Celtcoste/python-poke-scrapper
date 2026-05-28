@@ -1,12 +1,18 @@
 import requests
 import time
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
+from ..api.graphql_client import GraphQLClient, GraphQLError
+from ..api.queries import (
+    ALL_SERIES_QUERY,
+    CARDS_WITH_MISSING_IMAGES_QUERY,
+    UPLOAD_CARD_IMAGE_FROM_URL_MUTATION,
+)
 from ..database.image import (
     Image, insert_image,
     get_series_needing_images, get_all_series_with_images,
-    get_cards_needing_images, get_all_cards_with_images,
     update_serie_image,
-    update_card_translation_image_low, update_card_translation_image_high,
 )
 
 
@@ -33,7 +39,7 @@ def slug_to_univ_cdn_base(slug):
     parts = slug.split("/", 1)
     if len(parts) < 2:
         return None
-    rest = parts[1]  # sv/sv01
+    rest = parts[1]
     return f"https://assets.tcgdex.net/univ/{rest}"
 
 
@@ -62,7 +68,10 @@ def download_image_multi_ext(base_url, name, extensions=("webp", "png")):
 
 
 def scrape_serie_icons(conn, lang, uploader, dry_run=False, force=False):
-    """Scrape serie icon images from tcgdex CDN and upload to GCS."""
+    """Scrape serie icon images from tcgdex CDN and upload to GCS.
+
+    NOTE: legacy GCS-direct flow. Not migrated to backend mutation yet.
+    """
     from ..scrapper.scrapper import language_ids
     lang_id = language_ids[lang]
 
@@ -116,84 +125,164 @@ def scrape_serie_icons(conn, lang, uploader, dry_run=False, force=False):
     print(f"\nSerie icons summary: {success} OK, {failed} failed, {skipped} skipped")
 
 
-def scrape_card_images(conn, lang, uploader, serie=None, limit=None, dry_run=False, force=False):
-    """Scrape card images (low + high res) from tcgdex CDN and upload to GCS."""
-    from ..scrapper.scrapper import language_ids
-    lang_id = language_ids[lang]
+def _is_valid_image_url(url):
+    """HEAD-check that the URL returns an image content-type (not HTML 404)."""
+    try:
+        resp = requests.head(url, timeout=10, allow_redirects=True)
+        if resp.status_code != 200:
+            return False
+        content_type = resp.headers.get("Content-Type", "")
+        return content_type.startswith("image/")
+    except requests.RequestException:
+        return False
 
-    if force:
-        cards = get_all_cards_with_images(conn, lang_id, serie_slug=serie, limit=limit)
-    else:
-        cards = get_cards_needing_images(conn, lang_id, serie_slug=serie, limit=limit)
 
-    print(f"\nCards to process: {len(cards)}")
-    if not cards:
-        print("Nothing to do.")
-        return
+def resolve_serie_slugs(client, slugs, lang):
+    """Resolve serie slugs to numeric IDs via the admin blocs GraphQL query.
 
-    success = 0
-    skipped = 0
-    failed = 0
+    Uses `blocsAdmin` (no language filter) and matches purely on slug — the slug
+    already encodes the language (`poke-fr/...`), and the integer `tcg_language`
+    IDs are not stable across environments.
+    """
+    del lang  # kept for caller compatibility; slug carries the language
 
-    for i, card in enumerate(cards):
-        slug = card["slug"]
-        cdn_base = slug_to_cdn_base(slug)
-        if not cdn_base:
-            print(f"  [{i+1}/{len(cards)}] SKIP invalid slug: {slug}")
-            skipped += 1
+    data = client.execute(ALL_SERIES_QUERY)
+    slug_to_id = {}
+    for bloc in data.get("blocsAdmin") or []:
+        for serie in bloc.get("series") or []:
+            slug_to_id[serie["slug"]] = serie["id"]
+
+    resolved = []
+    for slug in slugs:
+        if slug in slug_to_id:
+            resolved.append(slug_to_id[slug])
+        else:
+            print(f"WARNING: serie slug '{slug}' not found, skipping")
+    return resolved
+
+
+def scrape_card_images(client=None, lang="fr", serie_slugs=None, serie_ids=None, limit=None, dry_run=False, workers=5):
+    """Scrape card images via the backend admin GraphQL mutation.
+
+    Uses concurrent workers for throughput. Each worker HEAD-checks the TCGDex
+    URL then calls `uploadCardImageFromURL`. Never overwrites: relies on the
+    query's NULL-only filter.
+
+    Accepts --serie (slugs) and/or --serie-id (numeric IDs). Both are merged.
+    """
+    if client is None:
+        client = GraphQLClient()
+
+    requested_filter = bool(serie_slugs) or bool(serie_ids)
+    resolved_ids = list(serie_ids or [])
+    if serie_slugs:
+        slug_ids = resolve_serie_slugs(client, serie_slugs, lang)
+        resolved_ids.extend(slug_ids)
+    if requested_filter and not resolved_ids:
+        raise SystemExit(
+            "ERROR: --serie/--serie-id was specified but none of the requested series "
+            "resolved against the backend. Refusing to scan the entire catalog. "
+            "Check the slug exists in the target DB (it must match a row in `set`/`bloc` "
+            "for the env your backend points at)."
+        )
+    serie_ids = resolved_ids or None
+
+    lang_prefix = f"poke-{lang}"
+    page_size = 100
+
+    for resolution in ("LOW", "HIGH"):
+        print(f"\n=== Resolution: {resolution} ===")
+
+        cards = list(_paginate_cards_needing(client, resolution, serie_ids, limit, page_size))
+        cards = [c for c in cards if c.get("slug", "").startswith(lang_prefix)]
+
+        print(f"Cards needing {resolution.lower()} ({lang}): {len(cards)}")
+        if not cards:
             continue
 
         if dry_run:
-            needs_low = card["image_uuid"] is None
-            needs_high = card["image_high_uuid"] is None
-            parts = []
-            if needs_low:
-                parts.append("low")
-            if needs_high:
-                parts.append("high")
-            print(f"  [{i+1}/{len(cards)}] DRY RUN: {slug} -> needs: {', '.join(parts)}")
+            for i, card in enumerate(cards, 1):
+                slug = card["slug"]
+                cdn_base = slug_to_cdn_base(slug)
+                url = f"{cdn_base}/{resolution.lower()}.webp" if cdn_base else "???"
+                print(f"  [{i}/{len(cards)}] DRY: id={card['id']} {slug} <- {url}")
             continue
 
-        print(f"  [{i+1}/{len(cards)}] {slug}...", end=" ", flush=True)
-        card_ok = True
+        lock = threading.Lock()
+        counters = {"success": 0, "failed": 0, "skipped": 0}
+        total = len(cards)
 
-        # Low resolution
-        if card["image_uuid"] is None:
-            low_url = f"{cdn_base}/low.webp"
-            low_gcs = f"cards/{slug}/low.webp"
-            low_data = download_image(low_url)
-            if low_data:
-                uploader.upload_from_bytes(low_data, low_gcs, content_type="image/webp")
-                low_uuid = insert_image(conn, Image(low_gcs, "image/webp"))
-                if low_uuid:
-                    update_card_translation_image_low(conn, card["id"], low_uuid)
-                else:
-                    card_ok = False
-            else:
-                card_ok = False
+        def _process_card(i, card):
+            slug = card["slug"]
+            cdn_base = slug_to_cdn_base(slug)
+            if not cdn_base:
+                with lock:
+                    counters["skipped"] += 1
+                    print(f"  [{i}/{total}] SKIP invalid slug: {slug}")
+                return
 
-        # High resolution
-        if card["image_high_uuid"] is None:
-            high_url = f"{cdn_base}/high.webp"
-            high_gcs = f"cards/{slug}/high.webp"
-            high_data = download_image(high_url)
-            if high_data:
-                uploader.upload_from_bytes(high_data, high_gcs, content_type="image/webp")
-                high_uuid = insert_image(conn, Image(high_gcs, "image/webp"))
-                if high_uuid:
-                    update_card_translation_image_high(conn, card["id"], high_uuid)
-                else:
-                    card_ok = False
-            else:
-                card_ok = False
+            url = f"{cdn_base}/{resolution.lower()}.webp"
 
-        if card_ok:
-            print("OK")
-            success += 1
-        else:
-            print("PARTIAL/FAIL")
-            failed += 1
+            if not _is_valid_image_url(url):
+                with lock:
+                    counters["skipped"] += 1
+                    print(f"  [{i}/{total}] {slug} SKIP (not an image)")
+                return
 
-        time.sleep(2.0)
+            try:
+                client.execute(UPLOAD_CARD_IMAGE_FROM_URL_MUTATION, {
+                    "cardID": card["id"],
+                    "url": url,
+                    "resolution": resolution,
+                })
+                with lock:
+                    counters["success"] += 1
+                    print(f"  [{i}/{total}] {slug} OK")
+            except (GraphQLError, requests.RequestException) as e:
+                with lock:
+                    counters["failed"] += 1
+                    print(f"  [{i}/{total}] {slug} FAIL ({e})")
 
-    print(f"\nCard images summary: {success} OK, {failed} failed, {skipped} skipped")
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(_process_card, i, card): card for i, card in enumerate(cards, 1)}
+            for future in as_completed(futures):
+                future.result()
+
+        print(f"\n{resolution} summary: {counters['success']} OK, {counters['failed']} failed, {counters['skipped']} skipped")
+
+
+def _paginate_cards_needing(client, resolution, serie_ids, limit, page_size):
+    """Yield {id, slug} dicts from cardsWithMissingImages until exhausted or limit hit."""
+    after = None
+    yielded = 0
+    while True:
+        first = page_size
+        if limit is not None:
+            remaining = limit - yielded
+            if remaining <= 0:
+                return
+            first = min(page_size, remaining)
+
+        data = client.execute(CARDS_WITH_MISSING_IMAGES_QUERY, {
+            "first": first,
+            "after": after,
+            "serieIDs": serie_ids,
+            "resolution": resolution,
+        })
+        conn = data.get("cardsWithMissingImages") or {}
+        edges = conn.get("edges") or []
+        if not edges:
+            return
+
+        for edge in edges:
+            node = edge.get("node")
+            if node and node.get("id") and node.get("slug"):
+                yield node
+                yielded += 1
+                if limit is not None and yielded >= limit:
+                    return
+
+        page_info = conn.get("pageInfo") or {}
+        if not page_info.get("hasNextPage"):
+            return
+        after = page_info.get("endCursor")
